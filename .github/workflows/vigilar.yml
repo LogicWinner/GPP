@@ -1,0 +1,39 @@
+# v12.6 (BA-4): cada mañana comprueba que la web de PresFlexi y el script de Google responden.
+# Si algo falla, la comprobación sale en rojo y GitHub avisa por email a la cuenta dueña del repositorio.
+# Se sube con py pruebas/publicar.py (el original está en publicar/vigilar.yml del proyecto GPP).
+name: Vigilar la web
+on:
+  schedule:
+    - cron: '0 6 * * *'   # 7:00 en España en invierno (8:00 en verano)
+  workflow_dispatch: {}
+permissions:
+  contents: read
+jobs:
+  vigilar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Comprobar la web y el script
+        run: |
+          set -u
+          WEB=https://presflexi.es   # v12.14 (BV): la web vive en Cloudflare; GitHub solo redirige
+          fallos=""
+          # cada cosa se prueba hasta 3 veces (con 1 minuto entre medias) para no avisar por un corte de segundos
+          probar() {
+            nombre="$1"; url="$2"; debe="$3"
+            for i in 1 2 3; do
+              if curl -sfL --max-time 30 "$url?vigilar=$RANDOM" | grep -q "$debe"; then echo "Bien: $nombre"; return 0; fi
+              sleep 60
+            done
+            echo "::error::Falla: $nombre ($url)"; fallos="$fallos $nombre;"
+          }
+          probar "página de solicitud" "$WEB/" "PresFlexi · Pide tu préstamo"
+          # GPP (/app/) tiene que estar CERRADO (Cloudflare Access pide el correo): si se abre sin más, es un fallo
+          cerrado=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 30 "$WEB/app/")
+          case "$cerrado" in 30[0-9]*cloudflareaccess.com*|403*) echo "Bien: GPP cerrado";; *) echo "::error::GPP (/app/) se abre sin pedir el correo ($cerrado)"; fallos="$fallos GPP abierto;";; esac
+          probar "version.json" "$WEB/version.json" '"version"'
+          probar "firma.json" "$WEB/firma.json" '"script"'
+          SCRIPT=$(curl -sfL --max-time 30 "$WEB/firma.json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["script"])' || true)
+          if [ -n "$SCRIPT" ]; then probar "script de Google" "$SCRIPT" '"gpp":1'; else fallos="$fallos script de Google (sin dirección);"; fi
+          if [ -n "$fallos" ]; then echo "Algo no responde:$fallos"; exit 1; fi
+          echo "Todo responde bien."
